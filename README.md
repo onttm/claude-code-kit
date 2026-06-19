@@ -35,7 +35,7 @@ into per-token API charges — a real, surprising bill. See `docs/CONVENTIONS.md
 ## Install
 
 ```bash
-git clone https://github.com/<you>/claude-code-kit.git
+git clone https://github.com/onttm/claude-code-kit.git
 cd claude-code-kit
 bash install.sh
 ```
