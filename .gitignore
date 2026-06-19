@@ -1,0 +1,7 @@
+# local Claude state — never committed
+settings.json
+settings.json.bak.*
+*.local
+
+# OS noise
+.DS_Store
