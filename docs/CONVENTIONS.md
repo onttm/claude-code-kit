@@ -105,3 +105,48 @@ server-side test.
 **Rule:** pre-compile everything at build time (esbuild IIFE bundle, all deps bundled,
 no CDN script tags, static imports only). For heavy computation that would block the main
 thread, use `requestAnimationFrame` chunking with a per-frame time budget — not Web Workers.
+
+---
+
+## Terminal / TUI settings that break selection and scrollback
+
+`"tui": "fullscreen"` in `~/.claude/settings.json` runs Claude Code in the terminal's
+**alternate screen buffer** with mouse capture on. Two symptoms follow, and they always
+appear together because they share one cause:
+
+- click-drag no longer selects text (the application has grabbed the mouse), and
+- the scroll wheel no longer scrolls the terminal's scrollback — the alt-screen has none,
+  so wheel events reach the app and land in shell history instead.
+
+**Bypass, works in any terminal whenever a TUI has grabbed the mouse:** hold `Shift` while
+dragging to select, and `Shift`+wheel to scroll.
+
+**Permanent fix:** set `"tui": "default"`. Prefer setting it explicitly over deleting the
+key — deleting falls back to whatever the install default is, which may itself be
+fullscreen. The setting is picked up by the settings watcher **live**; no restart needed.
+
+**If a terminal is ever left stuck** after a TUI crashes without restoring state:
+
+```bash
+printf '\e[?1000l\e[?1002l\e[?1003l\e[?1006l\e[?1049l'
+```
+
+Related: `autoScrollEnabled` and `wheelScrollAccelerationEnabled` are fullscreen-only and
+inert under `tui: default`.
+
+---
+
+## Verify before you publish
+
+See `docs/VERIFICATION.md` for the full set. The short version:
+
+- A claim about *mechanism* needs the test that would falsify it — run that test.
+- When evidence contradicts something you already said, stop and retract explicitly
+  before continuing. Noticing a contradiction is not the same as acting on it.
+- Read what the tool printed, not the shape you expected.
+- "It renders" is not "it runs" is not "it behaves".
+- Assume listings are truncated until you check the total.
+- Never let a comment satisfy a check.
+- Read a file's entry point before extending it.
+- Prove backward compatibility with `cmp`, not with an opinion.
+- Anything going outward gets an adversarial pass from a reader with no stake in it.
