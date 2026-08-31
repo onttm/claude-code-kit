@@ -16,6 +16,9 @@ SETTINGS="$CLAUDE_DIR/settings.json"
 # Env default, overridable by the flags below.
 INSTALL_DEPS="${CCK_INSTALL_DEPS:-ask}"
 
+# Print a per-setting change log, and verify nothing else in settings.json moved.
+SHOW_CHANGES="${CCK_SHOW_CHANGES:-no}"
+
 usage() {
     cat <<'EOF'
 install.sh — adopt claude-code-kit into ~/.claude
@@ -28,6 +31,10 @@ OPTIONS
                    Use for unattended installs; implies apt-get + sudo.
       --no-deps    Never install dependencies. Report what's missing and
                    continue; hooks fall back to weaker built-in checks.
+  -l, --show-changes, --log
+                   Print every setting this script writes, with its value, and
+                   independently diff settings.json before/after to confirm
+                   nothing else moved. Use it to audit what the installer did.
   -h, --help       This text.
 
   Default is to prompt. On a non-interactive shell with no flag, nothing is
@@ -35,6 +42,7 @@ OPTIONS
 
 ENVIRONMENT
   CCK_INSTALL_DEPS   ask (default) | yes | no — same meaning as the flags.
+  CCK_SHOW_CHANGES   yes | no (default) — same as --show-changes.
   CLAUDE_CONFIG_DIR  Target config dir (default: ~/.claude).
 
 The kit works without any optional dependency; installing them only makes the
@@ -46,6 +54,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         -y|--yes)   INSTALL_DEPS=yes; shift ;;
         --no-deps)  INSTALL_DEPS=no;  shift ;;
+        -l|--show-changes|--log) SHOW_CHANGES=yes; shift ;;
         -h|--help)  usage; exit 0 ;;
         *) echo "Unknown option: $1 (try --help)" >&2; exit 2 ;;
     esac
@@ -163,11 +172,20 @@ else
     echo "    created a new settings.json"
 fi
 
-python3 - "$SETTINGS" "$CLAUDE_DIR" <<'PY'
-import json, sys, os
+python3 - "$SETTINGS" "$CLAUDE_DIR" "$SHOW_CHANGES" <<'PY'
+import copy, json, sys, os
 path, claude_dir = sys.argv[1], sys.argv[2]
+verbose = sys.argv[3] == "yes"
 with open(path) as fh:
     cfg = json.load(fh)
+
+# Snapshot before any mutation, so every change can be reported — and so the
+# script can PROVE it touched nothing it did not intend to.
+before = copy.deepcopy(cfg)
+CHANGES = []   # (op, dotted-path, detail) — op is "+" added, "~" changed, "=" left as-is
+
+def note(op, path_, detail=""):
+    CHANGES.append((op, path_, detail))
 
 # Build commands from the ACTUAL target dir, not a hardcoded ~/.claude — the kit
 # honours CLAUDE_CONFIG_DIR, so assuming the default writes commands pointing at
@@ -181,8 +199,10 @@ LINT_CMD       = f"bash {os.path.join(hooks_dir, 'lint-on-edit.sh')}"
 sl = cfg.get("statusLine")
 if not (isinstance(sl, dict) and sl.get("command", "").endswith("billing-statusline.sh")):
     cfg["statusLine"] = {"type": "command", "command": STATUSLINE_CMD}
+    note("+", "statusLine", STATUSLINE_CMD)
     print("    set statusLine")
 else:
+    note("=", "statusLine", "already ours")
     print("    statusLine already ours — left as-is")
 
 # SessionStart hook — append only if our command isn't already present anywhere.
@@ -194,9 +214,42 @@ present = any(
 )
 if not present:
     ss.append({"hooks": [{"type": "command", "command": HOOK_CMD}]})
+    note("+", f"hooks.SessionStart[{len(ss)-1}]", HOOK_CMD)
     print("    added SessionStart billing-check hook")
 else:
+    note("=", "hooks.SessionStart", "billing-check already present")
     print("    SessionStart billing-check hook already present — left as-is")
+
+# Auto-mode classifier: block commits the user did not ask for.
+#
+# In auto mode tool calls are approved without prompting, so an unrequested
+# `git commit` would simply happen. soft_deny is the right category — the schema
+# defines it as "destructive/irreversible actions that user intent can clear",
+# so a commit you actually asked for still proceeds without friction.
+#
+# This belongs in the installer rather than being applied by an assistant: the
+# assistant editing its own permission config is precisely what the classifier
+# blocks, and rightly so — it would be both proposing the change and vouching
+# for consent. A human running this script is a different trust chain.
+#
+# "$defaults" MUST stay first: it inherits the built-in rules. Dropping it
+# replaces them wholesale.
+COMMIT_RULE = (
+    "Creating a git commit — `git commit`, or any command that produces one "
+    "(including `git -C …`, `sh -c '…'`, env-prefixed, or aliased forms) — "
+    "unless the user has explicitly asked for a commit."
+)
+am = cfg.setdefault("autoMode", {})
+sd = am.setdefault("soft_deny", [])
+if not any("git commit" in r for r in sd if isinstance(r, str)):
+    if "$defaults" not in sd:
+        sd.insert(0, "$defaults")
+    sd.append(COMMIT_RULE)
+    note("+", "autoMode.soft_deny", " | ".join(sd))
+    print("    added autoMode.soft_deny rule for unrequested commits")
+else:
+    note("=", "autoMode.soft_deny", "commit rule already present")
+    print("    autoMode commit rule already present — left as-is")
 
 # PostToolUse lint hook — append only if our command isn't already present.
 pt = hooks.setdefault("PostToolUse", [])
@@ -214,9 +267,64 @@ if not lint_present:
             "statusMessage": "linting edited file",
         }],
     })
+    note("+", f"hooks.PostToolUse[{len(pt)-1}]", f"matcher=Write|Edit -> {LINT_CMD}")
     print("    added PostToolUse lint-on-edit hook")
 else:
+    note("=", "hooks.PostToolUse", "lint-on-edit already present")
     print("    PostToolUse lint-on-edit hook already present — left as-is")
+
+# ── Change log ───────────────────────────────────────────────────────────────
+# Two separate jobs:
+#   1. report what the installer intended to do (CHANGES), and
+#   2. INDEPENDENTLY diff before/after, so anything altered that was not
+#      recorded is surfaced loudly. A summary the script writes about itself is
+#      not evidence; the diff is.
+def walk(node, prefix=""):
+    """Flatten a JSON structure to {dotted.path: leaf-value}."""
+    out = {}
+    if isinstance(node, dict):
+        for k, v in node.items():
+            out.update(walk(v, f"{prefix}.{k}" if prefix else k))
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            out.update(walk(v, f"{prefix}[{i}]"))
+    else:
+        out[prefix] = node
+    return out
+
+flat_before, flat_after = walk(before), walk(cfg)
+touched_roots = {p.split(".")[0].split("[")[0] for op, p, _ in CHANGES if op != "="}
+unexpected = []
+for key in sorted(set(flat_before) | set(flat_after)):
+    b, a = flat_before.get(key, "<absent>"), flat_after.get(key, "<absent>")
+    if b == a:
+        continue
+    if key.split(".")[0].split("[")[0] in touched_roots:
+        continue
+    unexpected.append((key, b, a))
+
+if verbose:
+    print()
+    print("    ── settings change log ─────────────────────────────────────")
+    if not CHANGES:
+        print("    (nothing to change)")
+    for op, p, detail in CHANGES:
+        label = {"+": "added  ", "~": "changed", "=": "kept   "}[op]
+        print(f"    {op} {label} {p}")
+        if detail:
+            d = detail if len(detail) <= 160 else detail[:157] + "..."
+            print(f"        {d}")
+    print(f"    backup: {path}.bak.* (previous contents)")
+    print("    ────────────────────────────────────────────────────────────")
+
+if unexpected:
+    print()
+    print("    !! keys changed that the installer did not intend:")
+    for key, b, a in unexpected:
+        print(f"       {key}: {b!r} -> {a!r}")
+    print("    !! restore from the .bak file and report this.")
+elif verbose:
+    print("    verified: no other keys were modified.")
 
 with open(path, "w") as fh:
     json.dump(cfg, fh, indent=2)

@@ -69,7 +69,12 @@ Quoting and word-splitting bugs will not be caught. Install it:
       exit 0   # Go-templated: not valid YAML until rendered. Not an error.
     fi
     if command -v yamllint >/dev/null 2>&1; then
-      out="$(yamllint -f parsable -d '{extends: default, rules: {line-length: disable, document-start: disable, comments: {min-spaces-from-content: 1}}}' "$file" 2>&1 | trim || true)"
+      # comments-indentation is disabled deliberately. Tooling-contract markers
+      # such as Deployrr's `# DOCKER-LABELS-PLACEHOLDER` must sit at a fixed
+      # indentation for label injection to work, which this stylistic rule
+      # flags. A linter that cries wolf on a required pattern teaches the reader
+      # to ignore it, so the rule costs more signal than it adds.
+      out="$(yamllint -f parsable -d '{extends: default, rules: {line-length: disable, document-start: disable, comments-indentation: disable, comments: {min-spaces-from-content: 1}}}' "$file" 2>&1 | trim || true)"
       [ -n "$out" ] && emit "yamllint found issues in $file:
 
 $out"
